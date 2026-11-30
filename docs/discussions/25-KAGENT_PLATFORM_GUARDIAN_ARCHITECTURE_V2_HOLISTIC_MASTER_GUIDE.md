@@ -177,3 +177,17 @@ SRE 在 UI 发指令 → Agent 加载黄金快照与安全围栏 → 判定是�
 - 设计文档：`docs/design/01`–`04`
 - 本系列实证：`docs/discussions/15`–`24`
 - 实机核查入口：见各分层文档末尾的只读命令清单
+
+---
+
+## 十、附：2026-11-30 对 `kagent-guardian-agent` 的复核修正
+
+本文 §3 Layer 2 与 §4 阶段 4 引用了"Golden Snapshot 门禁不可证 + Actor 卡死 `CRASHED`/`RESUMING`"。在改造计划编写前做了一次只读复核，结论需要按以下口径修正：
+
+1. **Agent 本身是 Ready 的**：`kagent-guardian-agent` 的 `Ready=True`，`reason=Ready`，`message="ActorTemplate golden snapshot is ready"`，`lastTransitionTime=2026-11-27T08:11:24Z`，且 `desiredRevision == latestSuccessfulRevision`。
+2. **但模板级不可观测**：`AgentTemplate/kagent-guardian-template` 的 `status` 为空；全集群 `Agent`/`AgentTemplate` 中不存在 `GoldenSnapshotReady` 这一条件类型。因此准确表述是"Agent 级已断言快照就绪，模板级缺少独立可观测条件"。
+3. **Actor 卡死当前不复现**：最近 60 分钟 controller 日志中 `ACTOR_STATE_CRASHED` 与 `MarkSuspending prerequisite` 均为 0 次；3 个 guardian session actor 的任务全部 `COMPLETED`。该现象属历史态。
+4. **真正的问题更严重也更简单**：Guardian 历史仅 3 个会话 / 3 个任务，最后一次运行是 `2026-11-24T06:59:40Z`，此后 **6 天 0 次运行**；同期其他 Agent 仍在正常执行任务。即：**运行时没坏，是调度链没接上**。
+5. 其余结论（Lease 从未被持有、账本硬编码、GC `DELETE 0`、Prompt 三态缺失、工具清单 12 vs 11）在复核中全部被证实。
+
+> 该修正已同步到 `implement/03-ARCHITECTURE_V2_GAP_REMEDIATION_MULTI_PHASE_PLAN.md` 的"§1 补、实测校准"，并将 G-11 由 S1 降为 S2、WP-2.2 由"修复"改为"观测 + 复发处置"。

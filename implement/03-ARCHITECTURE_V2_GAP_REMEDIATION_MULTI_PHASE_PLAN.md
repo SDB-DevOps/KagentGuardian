@@ -37,6 +37,33 @@
 
 ---
 
+## 一补、2026-11-30 对 `kagent-guardian-agent` 的实测校准
+
+在执行本计划前，对现网 `kagent/kagent-guardian-agent` 做了一次只读复核。**大部分判断被证实，但有一条关键结论需要修正**：Agent 运行时是健康的，它的问题不是"起不来"，而是"没人叫它"。
+
+| 项 | 计划中的表述 | 2026-11-30 实测 | 判定 |
+| :--- | :--- | :--- | :--- |
+| Agent 就绪 | G-11：`GoldenSnapshotReady` 不可证 | `Ready=True`，`reason=Ready`，`message="ActorTemplate golden snapshot is ready"`，`lastTransitionTime=2026-11-27T08:11:24Z`；`desiredRevision == latestSuccessfulRevision` | **需修正** |
+| 条件类型 | 假设存在 `GoldenSnapshotReady` 条件 | 全集群 `Agent`/`AgentTemplate` 中 `GoldenSnapshotReady` 字符串出现 **0 次**；`AgentTemplate.status` 为空 | **需修正（表述层面）** |
+| Actor 状态 | G-11：Actor 长期 `CRASHED`/`RESUMING` | 最近 **60 分钟** controller 日志中 `ACTOR_STATE_CRASHED` **0 次**、`MarkSuspending prerequisite` **0 次**；3 个 guardian session actor（version 6）任务全部 `COMPLETED` | **需修正（历史态，当前不复现）** |
+| Agent 运行能力 | 隐含"无法唤醒/无法运行" | Agent `Ready`；历史共 **3 个会话 / 3 个任务，全部 `COMPLETED`**；最后一次 `2026-11-24T06:59:40Z`，此后 **6 天 0 次运行** | **需修正（运行正常，缺触发）** |
+| Lease | G-10：`holderIdentity: null` 空置 | 实测 `spec` 中**连 `holderIdentity` 字段都没有**（`last-applied` 为 `null`），`resourceVersion=18643320`，自 2026-11-23 创建后未变更 | **确认，且比预想更彻底** |
+| 事实三态 | G-12：部署 Prompt 缺失 | live ConfigMap 3959 字节，`CONFIRMED` / `SUSPECTED` / `UNKNOWN` 计数均为 **0** | **确认** |
+| 工具清单 | G-17：12 绑定 vs 11 登记 | live AgentTemplate 绑定 **12 个** `github-ops` 工具，与仓库 YAML 一致 | **确认** |
+| Sentinel | G-08：恒 100 分 | `2026-11-30T08:30:01Z` 日志：`Health Baseline Score: 100/100`、`STATUS: GREEN` | **确认** |
+| Session GC | G-04：空转 | `2026-11-30T03:00:01Z` 日志：`Cleaned up records: DELETE 0` | **确认** |
+| 账本 | G-02/G-03：硬编码 + 写 main | `2026-11-29` 账本 `Status: 201` 直接写入 `main` | **确认** |
+
+### 校准结论
+
+1. **Doc 25 的总体判断不变，而且更强**：Guardian 自 2026-11-24 起 6 天没有任何运行；同期其他 Agent 在 2026-11-30 仍有大量任务执行。也就是说，**运行时没坏，是调度链断了**。
+2. **G-11 降级**：从 S1 降为 S2。准确表述应为："Agent 级 `Ready` 已断言黄金快照就绪；但 `AgentTemplate` 没有 status，也不存在独立的 `GoldenSnapshotReady` 条件，快照就绪缺乏模板级可观测性；历史上的 `CRASHED`/`RESUMING` 当前不复现。"
+3. **WP-2.2 降级**：从"修复 Actor 卡死"改为"注入 Actor 状态观测探针 + 复发处置手册"，不再作为 Phase 2 的阻塞项。真正阻塞 Phase 2 的是 **WP-2.1（触发通道）**。
+4. **Phase 2 的优先级重排**：先证明"能被叫醒"（Lease + 唤醒路径），再谈"叫醒后干得好不好"。Agent 的 3 次历史运行可作为唤醒链路的对照基线。
+5. **Phase 0 基线需补三项**：`agent_ready`、`agent_last_task_at`、`agent_task_counts`，用于验收时证明"从 6 天 0 次运行"变为"按需触发"。
+
+---
+
 ## 二、差距总账（Gap Register）
 
 > 严重度定义：**S0** = 直接导致"故障隐形/账本造假"；**S1** = 能力缺失或安全强度不足；**S2** = 文档/配置漂移；**S3** = 生产化不足。
@@ -54,7 +81,7 @@
 | **G-08** | L1 | Sentinel 判定维度过窄：只看 Node Ready、`kagent` 命名空间 Pod phase、PG | Doc 15 / Doc 25 §4 | **S0** | Phase 1 + 3 |
 | **G-09** | L1 | Sentinel `<85` 仅 `exit 1`，不抢 Lease、不唤醒 Agent，红色路径实际断路 | Doc 20 / Doc 25 §4 | **S0** | Phase 2 |
 | **G-10** | L2 | Lease `holderIdentity: null`，无任何流程真正抢占/续约/释放 | Doc 21 | **S1** | Phase 2 |
-| **G-11** | L2 | Substrate Actor 长期 `CRASHED`/`RESUMING`，`GoldenSnapshotReady` 不可证 | Doc 21 | **S1** | Phase 2 |
+| **G-11** | L2 | Agent 级 `Ready` 已断言快照就绪，但 `AgentTemplate` 无 status、无独立 `GoldenSnapshotReady` 条件；历史 `CRASHED`/`RESUMING` 当前不复现（2026-11-30 复核） | Doc 21 / 本文 §1 补 | **S2** | Phase 2 |
 | **G-12** | L3 | 事实三态 `CONFIRMED/SUSPECTED/UNKNOWN` 未写入部署 Prompt 与 Skill；事件中 `SUSPECTED` 计数 0 | Doc 22 | **S1** | Phase 3 |
 | **G-13** | L3 | 双模结构化输出被硬编码账本替代，无 `guardian.report.v1` 校验 | Doc 22 | **S1** | Phase 3 |
 | **G-14** | L5 | `kagent_sandbox_wakeup_duration_seconds` 在 Prometheus 中不存在，CFS 双因子缺第二因子 | Doc 24 | **S0** | Phase 1 |
@@ -106,9 +133,9 @@ graph TD
 
 | 阶段 | 准入条件 | 准出门禁（必须可机器验证） |
 | :--- | :--- | :--- |
-| Phase 0 | 拥有集群只读权限；GitHub 仓库可提 PR | 基线 JSON 落盘；`test/gates/00`、`10` 可重复执行且输出稳定 |
+| Phase 0 | 拥有集群只读权限；GitHub 仓库可提 PR | 基线 JSON 落盘（含 `05-agent-baseline.sh` 的 Agent 基线）；`test/gates/00`、`05`、`10` 可重复执行且输出稳定 |
 | Phase 1 | Phase 0 通过 | `guardian.health_snapshot` 有连续 ≥ 96 条记录（24h×4）；账本内容与 DB 一致；GC 真实删除数 > 0 或明确 0 且原因可解释；Alertmanager 测试告警 5 分钟内到达 Webhook；沙箱唤醒指标 PromQL 非空 |
-| Phase 2 | Phase 1 通过；Agent 可被程序化唤醒 | 人为把分数压到 <85 后：Lease 被抢占 → Agent 被唤醒 → 产生 Issue/PR；Lease 自动释放；Actor 不再卡 `CRASHED` |
+| Phase 2 | Phase 1 通过；Agent 当前 `Ready=True`（已验证），但尚无程序化触发通道 | 人为把分数压到 <85 后：Lease 被抢占 → Agent 被唤醒 → 产生 Issue/PR；Lease 自动释放；`agent_last_task_at` 从"6 天前"变为"刚刚" |
 | Phase 3 | Phase 1 通过 | Prompt/Skill 含三态强制段；报告 JSON 通过 schema 校验；工具绑定与策略库 100% 一致；`kagent-api` 要么恢复 `Accepted=True` 要么从模板中移除并记录决策 |
 | Phase 4 | Phase 2 通过 | 网关 2 副本跨节点；杀 1 副本工具调用成功率 ≥ 99%；PG 备份可恢复演练通过 |
 | Phase 5 | Phase 1–4 全部通过 | 5 类故障注入全部产生「告警 → 归因 → PR → 审批 → 调谐 → 账本」闭环证据 |
@@ -155,6 +182,45 @@ echo "[BASELINE] written to $OUT"
 ```
 
 **验收**：连续执行两次，除时间戳外所有字段一致；`ledger_hardcoded_lines` 必须为 `1`（证明确实存在硬编码）。
+
+#### WP-0.1b Agent 运行基线（2026-11-30 校准新增）
+
+**新增文件**：`test/gates/05-agent-baseline.sh`
+
+```bash
+#!/usr/bin/env bash
+# 只读：记录 Guardian 的就绪状态与实际运行次数/最后运行时间。
+set -uo pipefail
+PSQL="sudo k3s kubectl exec -n kagent deploy/kagent-postgresql -- psql -U kagent -t -A"
+
+READY=$(kubectl get agent kagent-guardian-agent -n kagent \
+  -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')
+UIDS=$($PSQL -d substrate -c \
+  "SELECT string_agg(quote_literal(uid), ',') FROM substrate.actors
+    WHERE encode(proto,'escape') LIKE '%kagent-guardian-agent%'")
+
+echo "agent_ready=$READY"
+echo "agent_session_actors=$($PSQL -d substrate -c \
+  "SELECT count(1) FROM substrate.actors WHERE encode(proto,'escape') LIKE '%kagent-guardian-agent%'")"
+echo "agent_task_stats:"
+$PSQL -d kagent -c \
+  "SELECT t.state, count(1) AS n, min(t.created_at) AS first, max(t.created_at) AS last
+     FROM kagent.session_task t
+    WHERE t.history_id IN (
+      SELECT history_id FROM kagent.session WHERE actor_uid IN ($UIDS)
+    )
+    GROUP BY t.state ORDER BY n DESC"
+```
+
+**2026-11-30 基线值**（用于改造后对比）：
+
+```text
+agent_ready=True
+agent_session_actors=3
+agent_task_stats: COMPLETED 3, first=2026-11-23T08:40:55Z, last=2026-11-24T06:59:40Z
+```
+
+> 改造成功的标志不是"任务变多"，而是"该触发时能触发"：红路径演练后 `last` 应变为演练时间，且 Lease 有持有记录。
 
 #### WP-0.2 建立"假绿"静态门禁
 
@@ -854,32 +920,38 @@ kubectl get lease kagent-guardian-lock -n kagent -o jsonpath='{.spec.holderIdent
 # 4. Agent 完成后 holderIdentity 回到 null
 ```
 
-### 7.2 WP-2.2 修复 Actor 卡死（G-11）
+### 7.2 WP-2.2 Actor 状态观测与复发处置（G-11，已降级）
 
-**现象**：controller 持续输出
+> **2026-11-30 校准**：本工作包原为"修复 Actor 卡死"，但实测最近 60 分钟 controller 日志中 `ACTOR_STATE_CRASHED` 与 `MarkSuspending prerequisite` 均为 **0 次**，3 个 guardian session actor 任务全部 `COMPLETED`。因此本项**不再作为 Phase 2 的阻塞项**，改为"可观测性 + 复发预案"。
+
+**保留的历史现象**（用于复发时比对）：
 
 ```text
 actor cannot perform RUNTIME_OPERATION_SUSPEND from ACTOR_STATE_CRASHED
 MarkSuspending prerequisite not met ... (got: ACTOR_STATE_RESUMING, want ACTOR_STATE_RUNNING)
 ```
 
-**处置顺序**（严禁直接删 CR 了事）：
+**本期实际动作**：
 
-1. **取证**：导出 `substrate.actors` 中目标 actor 的 `proto`，确认内部 `state` 与 `generation`；
-2. **定位**：确认是 controller 版本缺陷、快照损坏，还是资源不足导致反复崩溃；
-3. **修复**：
-   - 若为快照损坏 → 重建 `ActorTemplate` 快照（走 GitOps 修改，不手改）；
-   - 若为 controller 缺陷 → 升级 controller 镜像（PR + ArgoCD）；
-   - 若为资源不足 → 先做 Phase 4 的 right-sizing，再重试；
-4. **防复发探针**：新增 `GuardianActorStuck` 告警（已含于 WP-1.5.2），并让 Sentinel 的 `L3_control_plane` 维度读取 actor 状态。
+1. **观测探针**：`GuardianActorStuck` 告警已含于 WP-1.5.2；Sentinel 的 `L3_control_plane` 维度读取 `Agent.status.conditions[Ready]` 与 controller 重启增量。
+2. **快照可观测性**：`AgentTemplate` 当前 `status` 为空，无法从模板侧确认快照就绪。短期以 `Agent.status.conditions[Ready].message` 为准；中期向上游建议补充 `GoldenSnapshotReady` 条件（记录为上游需求，不在本仓库强改）。
+3. **复发处置手册**（仅在告警触发时执行）：
+   - 取证：`substrate.actors` 中目标 actor 的 `proto`（`substrate` schema，非 `public`）；
+   - 定位：controller 缺陷 / 快照损坏 / 资源不足；
+   - 修复：快照重建、controller 升级、right-sizing 三选一，全部走 PR + ArgoCD；
+   - 严禁直接删除 CR 了事。
 
 **验收**：
 
 ```bash
-kubectl logs -n kagent deploy/kagent-controller --since=10m | grep -c 'ACTOR_STATE_CRASHED'
-# 期望：0（连续 1 小时）
+# 1. 连续 1 小时无卡死日志（当前基线已为 0）
+kubectl logs -n kagent deploy/kagent-controller --since=60m | grep -cE 'ACTOR_STATE_CRASHED|MarkSuspending prerequisite'
+# 期望：0
+# 2. Agent Ready 条件保持 True
 kubectl get agent kagent-guardian-agent -n kagent -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
 # 期望：True
+# 3. 模板状态缺口被记录（允许为空，但必须有跟踪项）
+kubectl get agenttemplate kagent-guardian-template -n kagent -o jsonpath='{.status}'
 ```
 
 ### 7.3 WP-2.3 ArgoCD 接管 Guardian 清单（G-21）
@@ -953,7 +1025,8 @@ score<85 → Lease 抢占 → Agent 唤醒 → 读取 health_latest → 归因
 
 - [ ] Lease 在红路径下被真实持有并释放（非 `null` 常驻）
 - [ ] Agent 可被程序化唤醒（路径 A 或 B 已定稿并写入设计文档）
-- [ ] Actor 连续 1 小时无 `CRASHED`/`RESUMING` 报错
+- [ ] Actor 连续 1 小时无 `CRASHED`/`RESUMING` 报错（2026-11-30 基线已为 0，属"保持"而非"修复"）
+- [ ] `agent_last_task_at` 因红路径演练而更新（证明触发链路真实可用）
 - [ ] ArgoCD `kagent-guardian` 应用 `Synced & Healthy`
 - [ ] 最小闭环五件证据齐全
 
@@ -1284,7 +1357,7 @@ spec:
 | 新增 | `deploy/guardian/watchdog-cronjob.yaml` | WP-1.5.3 |
 | 新增 | `deploy/argocd/kagent-guardian-app.yaml` | WP-2.3 |
 | 新增 | `schemas/guardian.report.v1.json` | WP-3.2 |
-| 新增 | `test/gates/00-baseline-capture.sh`、`10-contract-check.sh`、`30-ledger-provenance.py`、`40-report-schema.py`、`50-tool-parity.sh`、`60-duplicate-tools.py` | 全阶段 |
+| 新增 | `test/gates/00-baseline-capture.sh`、`05-agent-baseline.sh`、`10-contract-check.sh`、`30-ledger-provenance.py`、`40-report-schema.py`、`50-tool-parity.sh`、`60-duplicate-tools.py` | 全阶段 |
 | 修改 | `deploy/guardian/sentinel-cronjob.yaml` | WP-1.2 / 2.1 |
 | 修改 | `deploy/guardian/ledger-cronjob.yaml` | WP-1.3 |
 | 修改 | `deploy/guardian/session-gc-cronjob.yaml` | WP-1.4 |
@@ -1331,7 +1404,7 @@ spec:
 | G-08 | WP-1.2 / 3.1 | 1/3 | 维度覆盖检查 |
 | G-09 | WP-2.1 | 2 | Lease 被持有 |
 | G-10 | WP-2.1 | 2 | `holderIdentity` 非空且可释放 |
-| G-11 | WP-2.2 | 2 | controller 日志无 `CRASHED` |
+| G-11 | WP-2.2 | 2 | controller 日志无 `CRASHED`；模板状态缺口已登记 |
 | G-12 | WP-3.1 | 3 | `SUSPECTED` 计数 > 0 |
 | G-13 | WP-3.2 | 3 | `40-report-schema.py` |
 | G-14 | WP-1.5.4 | 1 | PromQL 非空 |
