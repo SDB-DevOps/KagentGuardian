@@ -9,7 +9,7 @@
 
 ## 一、可视化架构图纸概述 (Draw.io Overview)
 
-在 `docs/design/kagent-guardian-architecture.drawio`（及 `doc/design/kagent-guardian-architecture.drawio`）中，完整绘制了 Kagent Guardian 智能体的系统架构模型与运行时工作机制。图纸由两大核心视图（多页结构）组成：
+在 `docs/design/kagent-guardian-architecture.drawio` 中，完整绘制了 Kagent Guardian 智能体的系统架构模型与运行时工作机制。图纸由两大核心视图（多页结构）组成：
 
 1. **Page 1: 总体架构与主要模块图 (Architecture & Modules)**
    - 全景展示触发调度、并发治理、Agent 认知引擎、统一 MCP 网关、四元组工具链与底层集群的垂直拓扑分层。
@@ -127,7 +127,6 @@ flowchart TD
 1. 在 VS Code 插件市场搜索并安装 **`Draw.io Integration`** (作者：*Henning Dieterichs*)。
 2. 在项目目录中直接点击打开：
    - `docs/design/kagent-guardian-architecture.drawio`
-   - 或 `doc/design/kagent-guardian-architecture.drawio`
 3. 底部标签页可自由切换：
    - `1. 总体架构与主要模块 (Architecture & Modules)`
    - `2. 工作时序与自愈闭环流 (How It Works: Workflow & Self-Healing)`
