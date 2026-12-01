@@ -1,0 +1,285 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kagent-guardian-sentinel-script
+  namespace: kagent
+  labels:
+    app.kubernetes.io/name: kagent-guardian-sentinel
+    app.kubernetes.io/part-of: kagent-guardian
+data:
+  sentinel.sh: |
+    #!/usr/bin/env bash
+    # Sentinel v2：多维度真实打分 + 单一事实源 + 幂等唤醒。
+    # 任何维度采集失败 => UNKNOWN（-10 惩罚），绝不默认满分。
+    set -uo pipefail
+
+    K="kubectl"
+    NS="kagent"
+    COLLECTOR_VER="2.0.0"
+    RUN_ID="sentinel-$(date -u +%Y%m%dT%H%M%SZ)-$(cat /proc/sys/kernel/random/uuid | cut -c1-8)"
+    SNAPSHOT="/run/health/snapshot.json"
+    PROM="http://kube-prom-stack-kube-prome-prometheus.monitoring.svc:9090"
+    BACKEND="http://agentstage-backend.kagent.svc.cluster.local:8080"
+    CONTROLLER="http://kagent-controller.kagent.svc.cluster.local:8083"
+    AGENT_PATH="/agents/kagent/kagent-guardian-agent"
+    DIMS='[]'
+    ISSUES='[]'
+    EVIDENCE='{}'
+    HAVE_UNKNOWN=0
+    TOTAL=0
+
+    log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] [SENTINEL] $*"; }
+
+    add_dimension() {
+      local name="$1" weight="$2" passed="$3" detail="$4"
+      local p="null"
+      if [ "$passed" = "true" ] || [ "$passed" = "false" ]; then p="$passed"; fi
+      DIMS=$(printf '%s' "$DIMS" | jq -c \
+        --arg n "$name" --argjson w "$weight" --argjson p "$p" --arg d "$detail" \
+        '. + [{name:$n,weight:$w,passed:$p,detail:$d}]')
+      if [ "$passed" = "true" ]; then
+        TOTAL=$((TOTAL + weight))
+      elif [ "$passed" = "unknown" ]; then
+        HAVE_UNKNOWN=1
+        ISSUES=$(printf '%s' "$ISSUES" | jq -c \
+          --arg n "$name" --arg d "$detail" '. + [{dimension:$n,severity:"UNKNOWN",detail:$d}]')
+      else
+        ISSUES=$(printf '%s' "$ISSUES" | jq -c \
+          --arg n "$name" --arg d "$detail" '. + [{dimension:$n,severity:"DEGRADED",detail:$d}]')
+      fi
+      log "dimension $name weight=$weight passed=$passed detail=$detail"
+    }
+
+    # ---------------- 维度采集 ----------------
+
+    check_node() {
+      local raw bad
+      raw=$($K get nodes --no-headers 2>/dev/null)
+      if [ -z "$raw" ]; then add_dimension L1_node 25 unknown "no node data"; return; fi
+      bad=$(printf '%s\n' "$raw" | awk '$2 != "Ready" {n++} END {print n+0}')
+      if [ "$bad" -eq 0 ]; then
+        add_dimension L1_node 25 true "all nodes Ready"
+      else
+        add_dimension L1_node 25 false "$bad node(s) NotReady/Unknown"
+      fi
+    }
+
+    check_pressure() {
+      local raw maxmem
+      raw=$($K top node --no-headers 2>/dev/null)
+      if [ -z "$raw" ]; then add_dimension L1_pressure 10 unknown "kubectl top node unavailable"; return; fi
+      maxmem=$(printf '%s\n' "$raw" | awk '{gsub("%","",$5); if ($5+0>m) m=$5+0} END{print m+0}')
+      if [ "$maxmem" -gt 90 ]; then
+        add_dimension L1_pressure 10 false "max memory ${maxmem}% > 90%"
+      elif [ "$maxmem" -gt 80 ]; then
+        add_dimension L1_pressure 5 false "max memory ${maxmem}% > 80% (half deduction)"
+      else
+        add_dimension L1_pressure 10 true "max memory ${maxmem}%"
+      fi
+    }
+
+    check_core_pods() {
+      local bad
+      bad=$($K get pods -n $NS --no-headers 2>/dev/null | grep -cE 'CrashLoopBackOff|Error|OOMKilled|ImagePullBackOff')
+      if [ "$bad" -eq 0 ]; then
+        add_dimension L2_core_pods 20 true "no crashing pods in $NS"
+      else
+        local penalty=$((bad * 10)); [ "$penalty" -gt 20 ] && penalty=20
+        add_dimension L2_core_pods $((20 - penalty)) false "$bad crashing pod(s) in $NS"
+      fi
+    }
+
+    prom_query() {
+      local q="$1" out
+      out=$(curl -sS -m 8 --get --data-urlencode "query=$q" "$PROM/api/v1/query" 2>/dev/null)
+      if [ -z "$out" ]; then return 2; fi
+      printf '%s' "$out" | jq -r '.status' 2>/dev/null | grep -q success || return 3
+      printf '%s' "$out" | jq -c '.data.result' 2>/dev/null
+    }
+
+    check_restarts() {
+      local result n penalty
+      result=$(prom_query 'sum(increase(kube_pod_container_status_restarts_total{namespace=~"kagent|ate-system|monitoring"}[1h]))')
+      local rc=$?
+      if [ "$rc" -ne 0 ]; then add_dimension L2_restarts 15 unknown "prometheus query failed rc=$rc"; return; fi
+      n=$(printf '%s' "$result" | jq -r 'if length==0 then 0 else (.[0].value[1]|tonumber|floor) end' 2>/dev/null)
+      if [ "$n" -eq 0 ]; then
+        add_dimension L2_restarts 15 true "no restarts in 1h"
+      else
+        penalty=$((n * 5)); [ "$penalty" -gt 15 ] && penalty=15
+        add_dimension L2_restarts $((15 - penalty)) false "$n restart(s) in 1h"
+      fi
+    }
+
+    check_cross_ns() {
+      local bad ns
+      bad=0
+      for ns in opencost monitoring argocd logging; do
+        local c
+        c=$($K get pods -n "$ns" --no-headers 2>/dev/null | grep -cE 'CrashLoopBackOff|Error|OOMKilled|ImagePullBackOff')
+        bad=$((bad + c))
+      done
+      if [ "$bad" -eq 0 ]; then
+        add_dimension L2_cross_ns 10 true "cross-namespace pods healthy"
+      else
+        local penalty=$((bad * 5)); [ "$penalty" -gt 10 ] && penalty=10
+        add_dimension L2_cross_ns $((10 - penalty)) false "$bad abnormal pod(s) across 4 namespaces"
+      fi
+    }
+
+    check_control_plane() {
+      local raw bad
+      raw=$($K get deploy kagent-controller,kagent-postgresql -n $NS -o json 2>/dev/null)
+      if [ -z "$raw" ]; then add_dimension L3_control_plane 10 unknown "deployment status unavailable"; return; fi
+      bad=$(printf '%s' "$raw" | jq -r '[.items[] | select((.status.availableReplicas // 0) < (.spec.replicas // 1))] | length' 2>/dev/null)
+      if [ "$bad" -eq 0 ]; then
+        add_dimension L3_control_plane 10 true "controller + postgresql available"
+      else
+        add_dimension L3_control_plane 0 false "$bad control-plane deployment(s) unavailable"
+      fi
+    }
+
+    check_mcp() {
+      local raw bad
+      raw=$($K get remotemcpserver -n $NS -o json 2>/dev/null)
+      if [ -z "$raw" ]; then add_dimension L4_mcp 5 unknown "remotemcpserver status unavailable"; return; fi
+      bad=$(printf '%s' "$raw" | jq -r '[.items[] | select(any(.status.conditions[]?; .type=="Accepted" and .status!="True"))] | length' 2>/dev/null)
+      if [ "$bad" -eq 0 ]; then
+        add_dimension L4_mcp 5 true "all RemoteMCPServer Accepted"
+      else
+        local penalty=$((bad * 2)); [ "$penalty" -gt 5 ] && penalty=5
+        add_dimension L4_mcp $((5 - penalty)) false "$bad RemoteMCPServer(s) not Accepted"
+      fi
+    }
+
+    check_metrics() {
+      local wakeup cfs
+      wakeup=$(prom_query 'count(kagent_sandbox_wakeup_duration_seconds)')
+      if [ $? -ne 0 ]; then add_dimension L5_metrics 5 unknown "prometheus unavailable for wakeup metric"; return; fi
+      cfs=$(prom_query 'count(container_cpu_cfs_throttled_periods_total)')
+      if [ $? -ne 0 ]; then add_dimension L5_metrics 5 unknown "prometheus unavailable for CFS metric"; return; fi
+      local w c
+      w=$(printf '%s' "$wakeup" | jq -r 'if length==0 then 0 else (.[0].value[1]|tonumber) end' 2>/dev/null)
+      c=$(printf '%s' "$cfs" | jq -r 'if length==0 then 0 else (.[0].value[1]|tonumber) end' 2>/dev/null)
+      if [ "$w" -gt 0 ] && [ "$c" -gt 0 ]; then
+        add_dimension L5_metrics 5 true "wakeup+CFS metrics present"
+      else
+        add_dimension L5_metrics 0 false "wakeup_series=$w cfs_series=$c"
+      fi
+    }
+
+    # ---------------- 主流程 ----------------
+
+    log "Starting v2 multi-dimension patrol run_id=$RUN_ID"
+    check_node
+    check_pressure
+    check_core_pods
+    check_restarts
+    check_cross_ns
+    check_control_plane
+    check_mcp
+    check_metrics
+
+    SCORE=$TOTAL
+    if [ "$HAVE_UNKNOWN" -eq 1 ]; then
+      SCORE=$((SCORE - 10)); [ "$SCORE" -lt 0 ] && SCORE=0
+      VERDICT="UNKNOWN"
+    elif [ "$SCORE" -ge 85 ]; then
+      VERDICT="GREEN"
+    elif [ "$SCORE" -ge 60 ]; then
+      VERDICT="AMBER"
+    else
+      VERDICT="RED"
+    fi
+
+    # 红路径演练专用开关（仅通过一次性 Job 注入，不写入生产 CronJob）
+    if [ "${FORCE_RED:-0}" = "1" ]; then
+      log "FORCE_RED drill: overriding verdict to RED"
+      SCORE=50
+      VERDICT="RED"
+    fi
+
+    jq -n \
+      --arg run_id "$RUN_ID" \
+      --arg observed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      --argjson score "$SCORE" \
+      --arg verdict "$VERDICT" \
+      --argjson dimensions "$DIMS" \
+      --argjson issues "$ISSUES" \
+      --argjson evidence "$EVIDENCE" \
+      --arg collector_ver "$COLLECTOR_VER" \
+      '{run_id:$run_id,observed_at:$observed_at,source:"sentinel",score:$score,
+        verdict:$verdict,dimensions:$dimensions,issues:$issues,evidence:$evidence,
+        collector_ver:$collector_ver}' > "$SNAPSHOT"
+
+    # 供 psql sidecar 直接读取的扁平字段（postgres 镜像无 python/jq）
+    jq -r .run_id "$SNAPSHOT" > /run/health/run_id
+    jq -r '.score|if .==null then "null" else tostring end' "$SNAPSHOT" > /run/health/score
+    jq -r .verdict "$SNAPSHOT" > /run/health/verdict
+    jq -c .dimensions "$SNAPSHOT" > /run/health/dimensions.json
+    jq -c .issues "$SNAPSHOT" > /run/health/issues.json
+    jq -c .evidence "$SNAPSHOT" > /run/health/evidence.json
+
+    log "Score ${SCORE}/100 verdict=$VERDICT"
+
+    # 只读镜像（账本/Agent/人工均可读）
+    $K create configmap kagent-guardian-health-latest -n $NS \
+      --from-file=snapshot.json="$SNAPSHOT" --dry-run=client -o yaml | \
+      $K apply -f - >/dev/null
+
+    # ---------------- 唤醒（仅非 GREEN） ----------------
+    if [ "$VERDICT" = "GREEN" ]; then
+      log "GREEN: no wakeup. Zero token consumed."
+      exit 0
+    fi
+
+    LAST_EPOCH=$($K get configmap kagent-guardian-trigger-state -n $NS -o jsonpath='{.data.last_trigger_epoch}' 2>/dev/null)
+    NOW_EPOCH=$(date -u +%s)
+    if [ -n "$LAST_EPOCH" ] && [ $((NOW_EPOCH - LAST_EPOCH)) -lt 1800 ]; then
+      log "Cooldown active (last trigger ${LAST_EPOCH}), skipping wakeup."
+      exit 0
+    fi
+
+    log "Acquiring lease kagent-guardian-lock"
+    $K patch lease kagent-guardian-lock -n $NS --type=merge -p \
+      "{\"spec\":{\"holderIdentity\":\"$RUN_ID\",\"leaseDurationSeconds\":600,\"renewTime\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}" \
+      >/dev/null
+    if [ "$?" -ne 0 ]; then
+      log "Lease acquisition failed; abort wakeup."
+      exit 2
+    fi
+
+    CLIENT_ID=$(cat /etc/guardian-sa/client_id)
+    CLIENT_SECRET=$(cat /etc/guardian-sa/client_secret)
+    TOKEN_JSON=$(curl -sS -m 15 -X POST -u "$CLIENT_ID:$CLIENT_SECRET" \
+      "$BACKEND/api/authn/service-token")
+    TOKEN=$(printf '%s' "$TOKEN_JSON" | jq -r '.token // empty')
+    if [ -z "$TOKEN" ]; then
+      log "Service token issue failed: $(printf '%s' "$TOKEN_JSON" | head -c 200)"
+      $K patch lease kagent-guardian-lock -n $NS --type=merge -p '{"spec":{"holderIdentity":null}}' >/dev/null
+      exit 3
+    fi
+
+    SNAP_TEXT=$(cat "$SNAPSHOT")
+    PROMPT="Guardian Sentinel 触发（run_id=$RUN_ID, verdict=$VERDICT, score=$SCORE）。以下是唯一健康事实：\n$SNAP_TEXT\n请按三态契约（CONFIRMED/SUSPECTED/UNKNOWN）归因；仅在有证据时创建 GitHub Issue/PR；输出 guardian.report.v1 JSON。无证据不得声称健康。"
+    BODY=$(jq -n --arg id "$RUN_ID" --arg mid "$RUN_ID-msg" --arg text "$PROMPT" \
+      '{jsonrpc:"2.0",id:$id,method:"SendMessage",params:{message:{messageId:$mid,role:"ROLE_USER",parts:[{text:$text}]}}}')
+
+    log "Sending A2A wakeup to $AGENT_PATH"
+    RESP=$(curl -sS -m 120 -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+      --data "$BODY" "$CONTROLLER$AGENT_PATH")
+    STATE=$(printf '%s' "$RESP" | jq -r '.result.task.status.state // "NO_RESPONSE"' 2>/dev/null)
+    log "A2A task state=$STATE"
+
+    $K patch lease kagent-guardian-lock -n $NS --type=merge -p '{"spec":{"holderIdentity":null}}' >/dev/null
+    $K create configmap kagent-guardian-trigger-state -n $NS \
+      --from-literal=last_trigger_epoch="$NOW_EPOCH" \
+      --from-literal=last_run_id="$RUN_ID" \
+      --from-literal=last_state="$STATE" \
+      --dry-run=client -o yaml | $K apply -f - >/dev/null
+
+    if [ "$STATE" != "TASK_STATE_COMPLETED" ]; then
+      log "Wakeup did not complete; leaving verdict=$VERDICT for ledger."
+      exit 4
+    fi
+    exit 0

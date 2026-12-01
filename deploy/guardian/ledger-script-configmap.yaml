@@ -1,0 +1,198 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kagent-guardian-ledger-script
+  namespace: kagent
+  labels:
+    app.kubernetes.io/name: kagent-guardian-ledger-archiver
+    app.kubernetes.io/part-of: kagent-guardian
+data:
+  archiver.py: |
+    #!/usr/bin/env python3
+    """账本 v2：只读 guardian.health_snapshot，生成带出处日终报告并提交 PR。
+
+    硬约束：
+    - 不写 main；只创建/更新 ledger/<date> 分支并发 PR。
+    - 无数据必须输出 UNKNOWN / NO DATA 并以退出码 2 失败。
+    - 报告所有数字来自 DB 查询结果，不出现任何常量满分。
+    """
+    import base64
+    import datetime as dt
+    import json
+    import os
+    import sys
+    import time
+
+    import jwt
+    import psycopg2
+    import requests
+
+    REPO = os.environ.get("LEDGER_REPO", "SDB-DevOps/KagentGuardian")
+    API = "https://api.github.com"
+    TODAY = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).strftime("%Y-%m-%d")
+    YM = TODAY[:7]
+    BRANCH = "ledger/" + TODAY
+    PATH = f"docs/patrol-reports/{YM}/patrol-{TODAY}.md"
+
+
+    def db_rows():
+        conn = psycopg2.connect(
+            host=os.environ["PGHOST"], port=os.environ.get("PGPORT", "5432"),
+            user=os.environ["PGUSER"], password=os.environ["PGPASSWORD"],
+            dbname=os.environ["PGDATABASE"], connect_timeout=10,
+        )
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT run_id, observed_at, score, verdict, dimensions, issues
+                      FROM guardian.health_snapshot
+                     WHERE observed_at >= date_trunc('day', now() AT TIME ZONE 'UTC') - interval '1 day'
+                       AND observed_at <  date_trunc('day', now() AT TIME ZONE 'UTC')
+                     ORDER BY observed_at
+                    """
+                )
+                return cur.fetchall()
+        finally:
+            conn.close()
+
+
+    def app_headers():
+        app_id = os.environ["GITHUB_APP_ID"]
+        installation = os.environ["GITHUB_APP_INSTALLATION_ID"]
+        raw = os.environ["GITHUB_APP_PRIVATE_KEY"].replace("\\n", "\n")
+        now = int(time.time())
+        token = jwt.encode(
+            {"iat": now - 60, "exp": now + 540, "iss": app_id},
+            raw, algorithm="RS256",
+        )
+        r = requests.post(
+            f"{API}/app/installations/{installation}/access_tokens",
+            headers={"Authorization": f"Bearer {token}",
+                     "Accept": "application/vnd.github+json"},
+            timeout=20,
+        )
+        r.raise_for_status()
+        return {"Authorization": f"Bearer {r.json()['token']}",
+                "Accept": "application/vnd.github+json"}
+
+
+    def render(rows):
+        if not rows:
+            return (
+                f"# Kagent 平台巡检日终账本 ({TODAY})\n\n"
+                "- **数据来源**: guardian.health_snapshot\n"
+                "- **状态**: UNKNOWN / NO DATA（当日没有任何事实采样）\n"
+                "- **说明**: 无数据不等于健康；参见 `test/gates/00-baseline-capture.sh`。\n"
+            ), "UNKNOWN"
+
+        scores = [r[2] for r in rows if r[2] is not None]
+        counts = {}
+        issues_by_dim = {}
+        for row in rows:
+            verdict = row[3]
+            counts[verdict] = counts.get(verdict, 0) + 1
+            for issue in (row[5] or []):
+                dim = issue.get("dimension", "unknown")
+                rec = issues_by_dim.setdefault(dim, {"n": 0, "last": "", "detail": ""})
+                rec["n"] += 1
+                observed = row[1].strftime("%Y-%m-%dT%H:%M:%SZ")
+                if observed > rec["last"]:
+                    rec["last"] = observed
+                    rec["detail"] = issue.get("detail", "")
+
+        verdict_order = counts.get("UNKNOWN", 0) and "UNKNOWN" or (
+            counts.get("RED", 0) and "RED" or (
+                counts.get("AMBER", 0) and "AMBER" or "GREEN"))
+        lines = [
+            f"# Kagent 平台巡检日终账本 ({TODAY})",
+            "",
+            f"- **数据来源**: guardian.health_snapshot（当日 {len(rows)} 次采样）",
+            f"- **run_id 区间**: `{rows[0][0]}` → `{rows[-1][0]}`",
+            f"- **最低分 / 最高分 / 均值**: {min(scores) if scores else 'N/A'} / "
+            f"{max(scores) if scores else 'N/A'} / "
+            f"{(sum(scores) / len(scores)) if scores else 'N/A':.1f}",
+            "- **判定分布**: " + " / ".join(f"{k} {v}" for k, v in sorted(counts.items())),
+            f"- **当日最差判定**: {verdict_order}",
+            "",
+            "## 未闭合问题（按维度聚合）",
+            "",
+            "| 维度 | 次数 | 最近一次 | 证据 |",
+            "| :--- | ---: | :--- | :--- |",
+        ]
+        for dim, rec in sorted(issues_by_dim.items()):
+            lines.append(f"| {dim} | {rec['n']} | {rec['last']} | {rec['detail']} |")
+        if not issues_by_dim:
+            lines.append("| （无） | 0 | - | - |")
+        lines += [
+            "",
+            "## 数据缺口",
+            "",
+            f"- UNKNOWN 采样 {counts.get('UNKNOWN', 0)} 次；每次 UNKNOWN 均已在 "
+            "health_snapshot.issues 中保留采集错误原文。",
+            "",
+            "> 本报告由账本 Job 从数据库生成，经 PR 审阅后合并，不直接写入 main。",
+        ]
+        return "\n".join(lines) + "\n", verdict_order
+
+
+    def open_pr(content, worst):
+        headers = app_headers()
+        base_ref = requests.get(
+            f"{API}/repos/{REPO}/git/ref/heads/main", headers=headers, timeout=20)
+        base_ref.raise_for_status()
+        sha = base_ref.json()["object"]["sha"]
+
+        existing = requests.get(
+            f"{API}/repos/{REPO}/git/ref/heads/{BRANCH}", headers=headers, timeout=20)
+        current_sha = None
+        if existing.status_code == 200:
+            current_sha = existing.json()["object"]["sha"]
+        else:
+            created = requests.post(
+                f"{API}/repos/{REPO}/git/refs",
+                headers=headers, json={"ref": f"refs/heads/{BRANCH}", "sha": sha}, timeout=20)
+            created.raise_for_status()
+
+        payload = {
+            "message": f"docs(ledger): {TODAY} patrol report ({worst})",
+            "content": base64.b64encode(content.encode("utf-8")).decode("ascii"),
+            "branch": BRANCH,
+        }
+        if current_sha:
+            fetched = requests.get(
+                f"{API}/repos/{REPO}/contents/{PATH}?ref={BRANCH}", headers=headers, timeout=20)
+            if fetched.status_code == 200:
+                payload["sha"] = fetched.json()["sha"]
+        put = requests.put(f"{API}/repos/{REPO}/contents/{PATH}",
+                           headers=headers, json=payload, timeout=20)
+        put.raise_for_status()
+
+        pulls = requests.get(
+            f"{API}/repos/{REPO}/pulls",
+            params={"state": "open", "head": f"SDB-DevOps:{BRANCH}", "base": "main"},
+            headers=headers, timeout=20)
+        pulls.raise_for_status()
+        if pulls.json():
+            print(f"[LEDGER] PR already open: #{pulls.json()[0]['number']}")
+            return
+        pr = requests.post(
+            f"{API}/repos/{REPO}/pulls", headers=headers,
+            json={"title": f"docs(ledger): {TODAY} daily patrol report",
+                  "head": BRANCH, "base": "main",
+                  "body": f"Generated from `guardian.health_snapshot`. Worst verdict: {worst}.",
+                  "labels": ["guardian/ledger"]}, timeout=20)
+        pr.raise_for_status()
+        print(f"[LEDGER] PR opened: #{pr.json()['number']}")
+
+
+    def main():
+        rows = db_rows()
+        report, worst = render(rows)
+        print(report)
+        open_pr(report, worst)
+        return 2 if not rows else 0
+
+
+    if __name__ == "__main__":
+        sys.exit(main())

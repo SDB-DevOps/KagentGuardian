@@ -1,0 +1,132 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: guardian-health-schema
+  namespace: kagent
+  labels:
+    app.kubernetes.io/name: guardian-health-schema
+    app.kubernetes.io/part-of: kagent-guardian
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: guardian-health-schema
+    spec:
+      restartPolicy: OnFailure
+      containers:
+      # kagent 库：GC 归档必须在同一库同一事务中完成（Postgres 不能跨库写）。
+      - name: psql-kagent
+        image: docker.io/library/postgres:18-alpine
+        env:
+        - name: PGHOST
+          value: kagent-postgresql.kagent.svc.cluster.local
+        - name: PGUSER
+          value: kagent
+        - name: PGDATABASE
+          value: kagent
+        - name: PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: kagent-postgresql
+              key: POSTGRES_PASSWORD
+        command: ["/bin/sh", "-c"]
+        args:
+        - |
+          set -euo pipefail
+          psql -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE SCHEMA IF NOT EXISTS guardian;
+          CREATE TABLE IF NOT EXISTS guardian.session_archive (
+              id          bigserial PRIMARY KEY,
+              session_id  uuid        NOT NULL,
+              archived_at timestamptz NOT NULL DEFAULT now(),
+              payload     jsonb       NOT NULL,
+              restored_at timestamptz
+          );
+          CREATE INDEX IF NOT EXISTS session_archive_session_idx
+              ON guardian.session_archive (session_id);
+          SQL
+          echo "[SCHEMA] kagent.guardian ready"
+        resources:
+          limits:
+            cpu: 200m
+            memory: 128Mi
+          requests:
+            cpu: 50m
+            memory: 64Mi
+      # agentstage 库：健康事实源与账本/触发状态。
+      - name: psql-agentstage
+        image: docker.io/library/postgres:18-alpine
+        env:
+        - name: PGHOST
+          value: kagent-postgresql.kagent.svc.cluster.local
+        - name: PGUSER
+          value: kagent
+        - name: PGDATABASE
+          value: agentstage
+        - name: PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: kagent-postgresql
+              key: POSTGRES_PASSWORD
+        command: ["/bin/sh", "-c"]
+        args:
+        - |
+          set -euo pipefail
+          psql -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE SCHEMA IF NOT EXISTS guardian;
+
+          CREATE TABLE IF NOT EXISTS guardian.health_snapshot (
+              id            bigserial PRIMARY KEY,
+              run_id        text        NOT NULL UNIQUE,
+              observed_at   timestamptz NOT NULL DEFAULT now(),
+              source        text        NOT NULL
+                            CHECK (source IN ('sentinel','agent','manual','watchdog')),
+              score         integer     CHECK (score BETWEEN 0 AND 100),
+              verdict       text        NOT NULL
+                            CHECK (verdict IN ('GREEN','AMBER','RED','UNKNOWN')),
+              dimensions    jsonb       NOT NULL DEFAULT '{}'::jsonb,
+              issues        jsonb       NOT NULL DEFAULT '[]'::jsonb,
+              evidence      jsonb       NOT NULL DEFAULT '{}'::jsonb,
+              collector_ver text        NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS health_snapshot_observed_idx
+              ON guardian.health_snapshot (observed_at DESC);
+          CREATE INDEX IF NOT EXISTS health_snapshot_verdict_idx
+              ON guardian.health_snapshot (verdict, observed_at DESC);
+
+          CREATE OR REPLACE VIEW guardian.health_latest AS
+          SELECT DISTINCT ON (source) *
+          FROM guardian.health_snapshot
+          ORDER BY source, observed_at DESC;
+
+          CREATE TABLE IF NOT EXISTS guardian.job_run (
+              id           bigserial PRIMARY KEY,
+              job          text        NOT NULL,
+              run_id       text        NOT NULL UNIQUE,
+              started_at   timestamptz NOT NULL DEFAULT now(),
+              finished_at  timestamptz,
+              outcome      text        NOT NULL DEFAULT 'RUNNING'
+                           CHECK (outcome IN ('RUNNING','OK','DEGRADED','FAILED')),
+              metrics      jsonb       NOT NULL DEFAULT '{}'::jsonb,
+              error        text
+          );
+
+          CREATE TABLE IF NOT EXISTS guardian.trigger_state (
+              singleton       boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+              last_trigger_at timestamptz,
+              last_run_id     text,
+              trigger_count   integer NOT NULL DEFAULT 0
+          );
+          INSERT INTO guardian.trigger_state (singleton)
+          VALUES (true) ON CONFLICT DO NOTHING;
+          SQL
+          echo "[SCHEMA] agentstage.guardian ready"
+        resources:
+          limits:
+            cpu: 200m
+            memory: 128Mi
+          requests:
+            cpu: 50m
+            memory: 64Mi

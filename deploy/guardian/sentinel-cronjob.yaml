@@ -5,7 +5,7 @@ metadata:
   namespace: kagent
   labels:
     app.kubernetes.io/name: kagent-guardian-sentinel
-    app.kubernetes.io/part-of: kagent
+    app.kubernetes.io/part-of: kagent-guardian
 spec:
   schedule: "*/15 * * * *"
   concurrencyPolicy: Forbid
@@ -13,56 +13,99 @@ spec:
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
-      activeDeadlineSeconds: 120
+      activeDeadlineSeconds: 240
+      backoffLimit: 1
       template:
         metadata:
           labels:
             app.kubernetes.io/name: kagent-guardian-sentinel
         spec:
           serviceAccountName: kagent-guardian-sa
-          restartPolicy: OnFailure
+          restartPolicy: Never
           containers:
-          - name: sentinel
+          - name: collector
             image: bitnami/kubectl:latest
             command: ["/bin/sh", "-c"]
             args:
             - |
-              set -e
-              echo "[$(date -u +'%Y-%m-%dT%H:%M:%SZ')] [SENTINEL] Starting L1-L3 Tiered Short-Circuit Baseline Patrol..."
-              
-              SCORE=100
-              ISSUES=""
-              
-              # 1. L1 Node Health Check
-              NOT_READY_NODES=$(kubectl get nodes --no-headers | grep -v ' Ready' | wc -l || true)
-              if [ "$NOT_READY_NODES" -gt 0 ]; then
-                SCORE=$((SCORE - 30))
-                ISSUES="${ISSUES}[L1] ${NOT_READY_NODES} node(s) NotReady; "
-              fi
-              
-              # 2. L2 Pod Restarts & CrashLoopBackOff in kagent & ate-system
-              CRASH_PODS=$(kubectl get pods -n kagent --no-headers 2>/dev/null | grep -E 'CrashLoopBackOff|Error|OOMKilled' | wc -l || true)
-              if [ "$CRASH_PODS" -gt 0 ]; then
-                SCORE=$((SCORE - 25))
-                ISSUES="${ISSUES}[L2] ${CRASH_PODS} core pod(s) crashing/failing; "
-              fi
-              
-              # 3. L3 Controller & PostgreSQL check
-              PG_READY=$(kubectl get pods -n kagent -l app=kagent-postgresql --no-headers | grep -E '1/1|Running' | wc -l || true)
-              if [ "$PG_READY" -eq 0 ]; then
-                SCORE=$((SCORE - 35))
-                ISSUES="${ISSUES}[L3] PostgreSQL pod not ready; "
-              fi
-              
-              echo "[SENTINEL] Health Baseline Score: ${SCORE}/100"
-              if [ "$SCORE" -ge 85 ]; then
-                echo "[SENTINEL] STATUS: GREEN (Healthy). Zero Token consumed. Direct ledger snapshot logged."
-                exit 0
-              else
-                echo "[SENTINEL] STATUS: CIRCUIT_BREAKER_TRIGGERED (Score: ${SCORE}). Issues: ${ISSUES}"
-                echo "[SENTINEL] Escalating to Kagent Guardian Agent for deep root-cause diagnosis..."
+              cp /etc/guardian/sentinel.sh /tmp/sentinel.sh
+              chmod +x /tmp/sentinel.sh
+              /tmp/sentinel.sh
+            env:
+            - name: COLLECTOR_VERSION
+              value: "2.0.0"
+            volumeMounts:
+            - name: script
+              mountPath: /etc/guardian
+              readOnly: true
+            - name: sa
+              mountPath: /etc/guardian-sa
+              readOnly: true
+            - name: health
+              mountPath: /run/health
+            resources:
+              limits:
+                cpu: 300m
+                memory: 256Mi
+              requests:
+                cpu: 50m
+                memory: 96Mi
+          - name: persist
+            image: docker.io/library/postgres:18-alpine
+            env:
+            - name: PGHOST
+              value: kagent-postgresql.kagent.svc.cluster.local
+            - name: PGUSER
+              value: kagent
+            - name: PGDATABASE
+              value: agentstage
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: kagent-postgresql
+                  key: POSTGRES_PASSWORD
+            command: ["/bin/sh", "-c"]
+            args:
+            - |
+              set -euo pipefail
+              for i in $(seq 1 120); do
+                [ -s /run/health/snapshot.json ] && break
+                sleep 1
+              done
+              if [ ! -s /run/health/snapshot.json ]; then
+                echo "[PERSIST] no snapshot produced" >&2
                 exit 1
               fi
+              RUN_ID=$(cat /run/health/run_id)
+              SCORE=$(cat /run/health/score)
+              VERDICT=$(cat /run/health/verdict)
+              DIMS=$(cat /run/health/dimensions.json)
+              ISSUES=$(cat /run/health/issues.json)
+              EVIDENCE=$(cat /run/health/evidence.json)
+              if [ -z "$RUN_ID" ] || [ -z "$VERDICT" ]; then
+                echo "[PERSIST] invalid snapshot" >&2
+                exit 1
+              fi
+              OUTCOME=$( [ "$VERDICT" = "UNKNOWN" ] && echo DEGRADED || echo OK )
+              psql -v ON_ERROR_STOP=1 \
+                -v run_id="$RUN_ID" -v score="$SCORE" -v verdict="$VERDICT" \
+                -v dims="$DIMS" -v issues="$ISSUES" -v evidence="$EVIDENCE" \
+                -v outcome="$OUTCOME" <<'SQL'
+              INSERT INTO guardian.health_snapshot
+                (run_id, source, score, verdict, dimensions, issues, evidence, collector_ver)
+              VALUES (:'run_id', 'sentinel', nullif(:'score','null')::int, :'verdict',
+                      :'dims'::jsonb, :'issues'::jsonb, :'evidence'::jsonb, '2.0.0')
+              ON CONFLICT (run_id) DO NOTHING;
+
+              INSERT INTO guardian.job_run (job, run_id, finished_at, outcome, metrics)
+              VALUES ('sentinel', :'run_id', now(), :'outcome',
+                      jsonb_build_object('verdict', :'verdict', 'score', nullif(:'score','null')::int))
+              ON CONFLICT (run_id) DO NOTHING;
+              SQL
+              echo "[PERSIST] snapshot $RUN_ID stored"
+            volumeMounts:
+            - name: health
+              mountPath: /run/health
             resources:
               limits:
                 cpu: 200m
@@ -70,3 +113,12 @@ spec:
               requests:
                 cpu: 50m
                 memory: 64Mi
+          volumes:
+          - name: script
+            configMap:
+              name: kagent-guardian-sentinel-script
+          - name: sa
+            secret:
+              secretName: guardian-service-account
+          - name: health
+            emptyDir: {}
