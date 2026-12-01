@@ -269,6 +269,7 @@ data:
     log "Sending A2A wakeup to $AGENT_PATH"
     RESP=$(curl -sS -m 120 -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
       --data "$BODY" "$CONTROLLER$AGENT_PATH")
+    log "A2A response: $(printf '%s' "$RESP" | head -c 600)"
     STATE=$(printf '%s' "$RESP" | jq -r '.result.task.status.state // "NO_RESPONSE"' 2>/dev/null)
     log "A2A task state=$STATE"
 
