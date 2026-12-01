@@ -79,8 +79,16 @@ data:
     }
 
     check_core_pods() {
-      local bad
-      bad=$($K get pods -n $NS --no-headers 2>/dev/null | grep -cE 'CrashLoopBackOff|Error|OOMKilled|ImagePullBackOff')
+      local raw bad
+      raw=$($K get pods -n $NS -o json 2>/dev/null)
+      if [ -z "$raw" ]; then add_dimension L2_core_pods 20 unknown "pod status unavailable"; return; fi
+      # 只看仍在 Running/Pending 的 Pod；已结束的 Job Pod 不算故障。
+      bad=$(printf '%s' "$raw" | jq -r '[.items[]
+        | select(.status.phase=="Running" or .status.phase=="Pending")
+        | select(any(.status.containerStatuses[]?;
+            .state.waiting.reason=="CrashLoopBackOff" or
+            .state.waiting.reason=="ImagePullBackOff" or
+            .lastState.terminated.reason=="OOMKilled"))] | length' 2>/dev/null)
       if [ "$bad" -eq 0 ]; then
         add_dimension L2_core_pods 20 true "no crashing pods in $NS"
       else
@@ -112,11 +120,18 @@ data:
     }
 
     check_cross_ns() {
-      local bad ns
+      local bad ns raw
       bad=0
       for ns in opencost monitoring argocd logging; do
         local c
-        c=$($K get pods -n "$ns" --no-headers 2>/dev/null | grep -cE 'CrashLoopBackOff|Error|OOMKilled|ImagePullBackOff')
+        raw=$($K get pods -n "$ns" -o json 2>/dev/null)
+        if [ -z "$raw" ]; then add_dimension L2_cross_ns 10 unknown "pod status unavailable in $ns"; return; fi
+        c=$(printf '%s' "$raw" | jq -r '[.items[]
+          | select(.status.phase=="Running" or .status.phase=="Pending")
+          | select(any(.status.containerStatuses[]?;
+              .state.waiting.reason=="CrashLoopBackOff" or
+              .state.waiting.reason=="ImagePullBackOff" or
+              .lastState.terminated.reason=="OOMKilled"))] | length' 2>/dev/null)
         bad=$((bad + c))
       done
       if [ "$bad" -eq 0 ]; then
@@ -267,10 +282,20 @@ data:
       '{jsonrpc:"2.0",id:$id,method:"SendMessage",params:{message:{messageId:$mid,role:"ROLE_USER",parts:[{text:$text}]}}}')
 
     log "Sending A2A wakeup to $AGENT_PATH"
-    RESP=$(curl -sS -m 120 -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-      --data "$BODY" "$CONTROLLER$AGENT_PATH")
-    log "A2A response: $(printf '%s' "$RESP" | head -c 600)"
-    STATE=$(printf '%s' "$RESP" | jq -r '.result.task.status.state // "NO_RESPONSE"' 2>/dev/null)
+    RESP=""
+    STATE="NO_RESPONSE"
+    for attempt in 1 2 3 4; do
+      RESP=$(curl -sS -m 120 -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+        --data "$BODY" "$CONTROLLER$AGENT_PATH")
+      STATE=$(printf '%s' "$RESP" | jq -r '.result.task.status.state // "NO_RESPONSE"' 2>/dev/null)
+      CODE=$(printf '%s' "$RESP" | jq -r '.error.code // 0' 2>/dev/null)
+      if [ "$STATE" != "NO_RESPONSE" ]; then break; fi
+      log "A2A attempt $attempt: state=$STATE code=$CODE resp=$(printf '%s' "$RESP" | head -c 200)"
+      # -32004 = session busy; 退避重试，避免误判为唤醒失败。
+      if [ "$CODE" != "-32004" ]; then break; fi
+      sleep $((attempt * 2))
+    done
+    log "A2A final state=$STATE"
     log "A2A task state=$STATE"
 
     $K patch lease kagent-guardian-lock -n $NS --type=merge -p '{"spec":{"holderIdentity":null}}' >/dev/null
