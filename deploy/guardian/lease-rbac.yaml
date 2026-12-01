@@ -22,14 +22,19 @@ rules:
 - apiGroups: [""]
   resources: ["pods", "services", "endpoints", "events"]
   verbs: ["get", "list", "watch"]
-# Sentinel 只写这两个 ConfigMap（健康镜像 + 触发冷却状态），其余仍只读。
+# RBAC 限制：create 不能按 resourceNames 限定（K8s 设计），因此 create 全开，
+# 但 update/patch 只针对这三个固定 ConfigMap。
 - apiGroups: [""]
   resources: ["configmaps"]
-  verbs: ["get", "list", "watch"]
+  verbs: ["get", "list", "watch", "create"]
 - apiGroups: [""]
   resources: ["configmaps"]
   resourceNames: ["kagent-guardian-health-latest", "kagent-guardian-trigger-state", "kagent-guardian-watchdog-state"]
-  verbs: ["create", "update", "patch"]
+  verbs: ["update", "patch"]
+# metrics-server 读数（kubectl top node / pod）
+- apiGroups: ["metrics.k8s.io"]
+  resources: ["nodes", "pods"]
+  verbs: ["get", "list"]
 - apiGroups: ["apps"]
   resources: ["deployments", "statefulsets"]
   verbs: ["get", "list", "watch"]

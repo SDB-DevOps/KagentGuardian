@@ -129,9 +129,10 @@ data:
 
     check_control_plane() {
       local raw bad
-      raw=$($K get deploy kagent-controller,kagent-postgresql -n $NS -o json 2>/dev/null)
+      # 注意：该版本 kubectl 不支持逗号分隔的多个资源名，取全部再按名字过滤。
+      raw=$($K get deploy -n $NS -o json 2>/dev/null)
       if [ -z "$raw" ]; then add_dimension L3_control_plane 10 unknown "deployment status unavailable"; return; fi
-      bad=$(printf '%s' "$raw" | jq -r '[.items[] | select((.status.availableReplicas // 0) < (.spec.replicas // 1))] | length' 2>/dev/null)
+      bad=$(printf '%s' "$raw" | jq -r '[.items[] | select(.metadata.name=="kagent-controller" or .metadata.name=="kagent-postgresql") | select((.status.availableReplicas // 0) < (.spec.replicas // 1))] | length' 2>/dev/null)
       if [ "$bad" -eq 0 ]; then
         add_dimension L3_control_plane 10 true "controller + postgresql available"
       else
@@ -242,7 +243,7 @@ data:
 
     log "Acquiring lease kagent-guardian-lock"
     $K patch lease kagent-guardian-lock -n $NS --type=merge -p \
-      "{\"spec\":{\"holderIdentity\":\"$RUN_ID\",\"leaseDurationSeconds\":600,\"renewTime\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}" \
+      "{\"spec\":{\"holderIdentity\":\"$RUN_ID\",\"leaseDurationSeconds\":600,\"renewTime\":\"$(date -u +%Y-%m-%dT%H:%M:%S).000000Z\"}}" \
       >/dev/null
     if [ "$?" -ne 0 ]; then
       log "Lease acquisition failed; abort wakeup."
