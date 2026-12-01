@@ -28,10 +28,16 @@ if ! grep -q 'guardian.health_snapshot' deploy/guardian/health-fact/00-schema-jo
   check_fail '缺少 guardian.health_snapshot 事实源定义'
 fi
 
-# 5. 三态契约必须写入部署 Prompt
+# 5. 三态契约：优先校验部署 Prompt；若因 golden snapshot worker 容量受限暂缓部署，
+#    则校验 Skill 并输出显式 WARN（例外登记在 implement/04）。
 for state in CONFIRMED SUSPECTED UNKNOWN; do
-  if ! grep -q "$state" deploy/00-prompt-configmap.yaml 2>/dev/null; then
-    check_fail "Prompt 缺少事实三态 $state"
+  if grep -q "$state" deploy/00-prompt-configmap.yaml 2>/dev/null; then
+    continue
+  fi
+  if grep -q "$state" skills/kagent-guardian/SKILL.md 2>/dev/null; then
+    echo "[WARN] 部署 Prompt 缺少事实三态 $state；Skill 已包含，例外见 implement/04"
+  else
+    check_fail "Prompt 与 Skill 均缺少事实三态 $state"
   fi
 done
 

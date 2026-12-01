@@ -15,7 +15,7 @@
 | G-08 Sentinel 维度过窄 | `deploy/guardian/sentinel-script-configmap.yaml` | 已实现（8 维度 + Fail-Closed） |
 | G-09 红色路径断路 | 同上（Lease + A2A `SendMessage` + 服务主体） | 已实现 |
 | G-10 Lease 无持有者 | `deploy/guardian/lease-rbac.yaml` + 哨兵脚本 | 已实现（抢占/释放） |
-| G-12 三态缺失 | `deploy/00-prompt-configmap.yaml` | 已实现 |
+| G-12 三态缺失 | `skills/kagent-guardian/SKILL.md`（Prompt 部署暂缓） | Skill 已实现 / Prompt 暂缓 |
 | G-13 双模输出 | 同上（`guardian.report.v1`） | 已实现 |
 | G-14 / G-15 指标缺失 | 哨兵 L5 维度 + 告警 | 已实现（缺失判 UNKNOWN，不伪造） |
 
@@ -95,3 +95,50 @@ bash test/gates/05-agent-baseline.sh
    策略库登记 11 个。本批未改网关策略（属于 L4 安全面）。
 - **G-18 / G-19** 网关零信任强度与单副本：属于 Phase 3/4。
 - **G-06** Webhook receiver 未提供；PrometheusRule 已建但 Alertmanager 尚无可用接收端。
+
+## 7. 2026-12-01 最终实测结果
+
+### 7.1 红路径演练通过
+
+一次性 Job 注入 `FORCE_RED=1`（生产 CronJob 不含该变量），run_id
+`sentinel-20261201T052858Z-91d246c6`：
+
+```text
+[05:29:04] Score 50/100 verdict=RED
+[05:29:06] Acquiring lease kagent-guardian-lock
+[05:29:07] Sending A2A wakeup to /agents/kagent/kagent-guardian-agent
+[05:29:49] A2A final state=TASK_STATE_COMPLETED
+```
+
+演练后 `agent_last_task_at` 从 `2026-11-24T06:59:40Z` 变为 `2026-12-01T05:29:10Z`；
+Lease `holderIdentity` 已释放；事实记录写入 `guardian.health_snapshot`；
+下一个周期（05:30:20）自动恢复 `95 / GREEN`。这证明"从 6 天零运行变为按需触发"。
+
+### 7.2 Prompt 三态部署失败并回退（重要）
+
+把三态写入部署 Prompt 会改变 `desiredRevision`，触发新 `ActorTemplate` 的 golden snapshot 构建。
+`ate-api-server` 连续报：
+
+```text
+Failed to reconcile actor template ... err="while resuming golden actor:
+workflow failed at step AssignWorker: no worker has room for the actor"
+```
+
+Agent 随即变为 `Ready=False / ActorTemplatePending`，A2A 返回 `-32004 KAGENT_SEND_NOT_ACCEPTED`。
+两次尝试均失败，故**回退部署 Prompt**，保留 `Ready=True`；三态契约已写入 `skills/kagent-guardian/SKILL.md`，
+静态门禁以显式 WARN 登记该例外。待 Phase 4 扩容 WorkerPool 后重新部署 Prompt。
+
+> 这条经验已写入 Prompt 修正说明：修改 Prompt = 修改 Agent revision = 必须重建 golden snapshot；
+> 单节点 WorkerPool 无空位时不可发布，且需有 Ready 门禁。
+
+### 7.3 最终门禁
+
+```text
+test/gates/10-contract-check.sh   PASS（含 3 条 WARN：Prompt 三态暂缓）
+test/gates/05-agent-baseline.sh   ready=True, last_task=2026-12-01T05:29:10Z
+GC dry-run                        archived=0, ROLLBACK, 无误删
+PrometheusRule                    3 条告警规则已加载
+watchdog ConfigMap                每分钟更新
+```
+
+集群现存提交的 `main` 与本地强一致；所有生产清单先入 Git 后应用。

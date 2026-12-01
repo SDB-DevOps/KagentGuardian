@@ -84,7 +84,7 @@ Node Ready / 资源水位              Gateway 503 / CFS 节流率              
 | **L1** | 节点状态与资源负载 | `mcp-proxy-kagent-tool`: nodes, CPU/Mem requests | 所有 Node Ready<br>CPU Request $\le 80\%$ | Node NotReady / 配额超标 / 存在节点 OOMKilled |
 | **L2** | 网关与计算池健康度 | `mcp-proxy-kagent-tool`: pods, CFS throttled ratio | 1/1 Running<br>CFS 节流率 $\le 20\%$ | Pod CrashLoopBackOff / Restarts 激增 / CFS 节流 $> 20\%$ |
 | **L3** | 控制器与数据库健康 | `mcp-proxy-kagent-tool`: PostgreSQL & Controller pods | 调谐正常<br>DB 连接正常 | 出现大量的 DB Connection Pool Timeout 或 Deadlock |
-| **L4** | 端到端沙箱合成探针 | `mcp-proxy-kagent-tool`: Substrate golden snapshot | `GoldenSnapshotReady: True`<br>唤醒耗时 $\le 3.5\text{s}$ | 出现 503 网关超时 / 唤醒耗时 $> 5\text{s}$ / 黄金快照未就绪 |
+| **L4** | 端到端沙箱合成探针 | `mcp-proxy-kagent-tool`: Substrate golden snapshot | `Agent.status.conditions[Ready].message="ActorTemplate golden snapshot is ready"`<br>唤醒耗时 $\le 3.5\text{s}$ | 出现 503 网关超时 / 唤醒耗时 $> 5\text{s}$ / 黄金快照未就绪 |
 
 ---
 
@@ -156,7 +156,7 @@ Node Ready / 资源水位              Gateway 503 / CFS 节流率              
   - 网关 `atenet-router`: PASS (1/1 Running, 0 5xx)
   - WorkerPool `kagent-default`: PASS (CFS 节流率 < 5%, 0 Restarts)
   - 控制面与 PostgreSQL: PASS (调谐无积压, 存储连接正常)
-  - Substrate 黄金快照: READY (`GoldenSnapshotReady: True`)
+  - Substrate 黄金快照: READY (`Agent.status.conditions[Ready].message="ActorTemplate golden snapshot is ready"`)
 - **结论**: 平台运行时整体健康，无需触发深度诊断或 GitOps 变更。快照已写入日终账本。
 ```
 
@@ -195,3 +195,20 @@ Node Ready / 资源水位              Gateway 503 / CFS 节流率              
 - **排他锁释放状态**: Released (`kagent-guardian-lock`)
 ```
 
+
+## 7. 事实三态契约 (Tri-State Evidence Contract)
+
+1. 每条结论必须且只能标注为 `CONFIRMED` / `SUSPECTED` / `UNKNOWN`：
+   - CONFIRMED：有可回指的一手证据（run_id、PromQL 结果、kubectl JSON 片段、PR 链接）。
+   - SUSPECTED：存在相关性但缺决定性证据，必须列出待补证据与验证方法。
+   - UNKNOWN：采集失败、指标缺失或工具不可用；禁止用 GREEN / 满分兜底。
+2. 每条结论必须携带 evidence 字段；无 evidence 一律降为 UNKNOWN。
+3. 不允许"因为没查到异常所以健康"；没查到 = UNKNOWN。
+
+### 7.1 结构化输出 guardian.report.v1
+
+```json
+{"schema":"guardian.report.v1","run_id":"...","verdict":"GREEN|AMBER|RED|UNKNOWN","score":0,"findings":[{"dimension":"...","state":"CONFIRMED|SUSPECTED|UNKNOWN","detail":"...","evidence":"..."}],"actions":[{"type":"issue|pr|none","url":"..."}]}
+```
+
+> 部署状态：三态已写入本 Skill；部署 Prompt 因 golden snapshot 构建受 worker 容量限制而暂缓（见 implement/04）。
